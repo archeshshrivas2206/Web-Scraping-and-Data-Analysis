@@ -1,70 +1,162 @@
+import os
 import requests
 from bs4 import BeautifulSoup
-import os 
+from textblob import TextBlob
+from collections import Counter
+import csv
+from urllib.parse import urlparse
 from datetime import datetime
-from urllib.parse import urljoin   # NEW: helps build full URLs
 
+# === Setup directories ===
+RAW_DIR = "data/raw"
+ARTICLES_DIR = "data/articles"
+SUMMARY_FILE = "data/articles_summary.csv"
+os.makedirs(RAW_DIR, exist_ok=True)
+os.makedirs(ARTICLES_DIR, exist_ok=True)
 
+# === Step 1: Fetch main page ===
+url = input("Enter the url of the webpage to scrape: ").strip()
+response = requests.get(url, headers={"User-Agent": "Mozilla/5.0"})
+response.raise_for_status()
 
-url = input("Enter the url of the webpage to scrape: ")
-
-response = requests.get(url)
-html = response.text
-
-os.makedirs('data/raw', exist_ok=True)
-
+# Save raw HTML
+domain = urlparse(url).netloc.replace(".", "_")
 timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-safe_url = url.replace("https://", "").replace("http://", "").replace("/", "_")
-filename = f"data/raw/{safe_url}_{timestamp}.html"
+raw_file = os.path.join(RAW_DIR, f"{domain}_{timestamp}.html")
+with open(raw_file, "w", encoding="utf-8") as f:
+    f.write(response.text)
+print(f"Saved HTML to: {raw_file}")
 
-with open(filename, "w", encoding="utf-8") as f:
-    f.write(html)
-print("Saved HTML to:", filename)
+soup = BeautifulSoup(response.text, "html.parser")
 
+# Page Title
+page_title = soup.title.string.strip() if soup.title else "No Title"
+print("Page Title: ", page_title)
 
-soup = BeautifulSoup(html,'html.parser')
-
-print("Page Title: ",soup.title.string)
-
+# === Step 2: Extract article links ===
 links = []
-for a in soup.find_all("a", href=True):   # find all <a href="...">
+for a in soup.find_all("a", href=True):
     href = a["href"]
+    if href.startswith("/"):
+        full_url = "https://www.bbc.com" + href
+    elif href.startswith("http"):
+        full_url = href
+    else:
+        continue
 
-    # Convert relative URLs → absolute
-    full_url = urljoin(url, href)
+    # filter BBC article links
+    if "/news/articles/" in full_url:
+        if full_url not in links:
+            links.append(full_url)
 
-    # Simple filter: keep only links that look like articles
-    if "news" in full_url:   # (you can refine this later)
-        links.append(full_url)
-
-# Step 6: Print results
 print(f"\nFound {len(links)} article-like links:")
-for link in links[:20]:  # show first 20
-    print(link)
+for l in links:
+    print(l)
 
 
-    
-os.makedirs("data/articles", exist_ok=True)
-
-# Step 6: Loop through some links (not all, maybe first 5 for now)
-for i, link in enumerate(links[:5], start=1):  # first 5 links
+# === Step 3: Function to fetch & analyze articles ===
+def fetch_and_analyze_article(url, article_id):
+    """Fetch article, extract metadata, analyze sentiment, and save."""
     try:
-        print(f"\nFetching article {i}: {link}")
-        resp = requests.get(link, timeout=10)
-        article_html = resp.text
+        r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"})
+        r.raise_for_status()
+        soup = BeautifulSoup(r.text, "html.parser")
 
-        article_soup = BeautifulSoup(article_html, "html.parser")
+        # ---- Metadata ----
+        title = soup.find("h1")
+        title = title.get_text(strip=True) if title else "N/A"
 
-        # A naive way: collect all <p> tags as article body
-        paragraphs = [p.get_text() for p in article_soup.find_all("p")]
-        article_text = "\n".join(paragraphs)
+        author = soup.find("span", {"class": "ssrcss-68pt20-Text-TextContributorName"})
+        author = author.get_text(strip=True) if author else "N/A"
 
-        # Save to file
-        article_filename = f"data/articles/article_{i}.txt"
-        with open(article_filename, "w", encoding="utf-8") as f:
-            f.write(article_text)
+        date = soup.find("time")
+        date = date.get("datetime") if date else "N/A"
 
-        print(f"Saved {article_filename}")
+        # ---- Article Text ----
+        paragraphs = soup.find_all("p")
+        text = " ".join(p.get_text() for p in paragraphs)
+
+        # Save raw text
+        article_path = os.path.join(ARTICLES_DIR, f"article_{article_id}.txt")
+        with open(article_path, "w", encoding="utf-8") as f:
+            f.write(text)
+
+        # ---- Sentiment ----
+        blob = TextBlob(text)
+        polarity = blob.sentiment.polarity
+        subjectivity = blob.sentiment.subjectivity
+        sentiment = "Positive" if polarity > 0.05 else "Negative" if polarity < -0.05 else "Neutral"
+
+        # ---- Top Words ----
+        words = [w.lower() for w in blob.words if w.isalpha()]
+        freq = Counter(words)
+        top_words = ", ".join([f"{w}:{c}" for w, c in freq.most_common(10)])
+
+        # Print live progress
+        print(f"\nArticle {article_id}: {title}")
+        print(f" Author: {author}")
+        print(f" Date: {date}")
+        print(f" Saved to: {article_path}")
+
+        # Return row for CSV
+        return [article_id, title, author, date, url, polarity, subjectivity, sentiment, top_words]
 
     except Exception as e:
-        print(f"Failed to fetch {link}: {e}")
+        print(f"⚠️ Error fetching {url}: {e}")
+        return [article_id, "ERROR", "N/A", "N/A", url, 0, 0, "N/A", ""]
+
+
+# === Step 4: Save summaries to CSV ===
+with open(SUMMARY_FILE, "w", newline="", encoding="utf-8") as f:
+    writer = csv.writer(f)
+    writer.writerow(["ID", "Title", "Author", "Date", "URL", "Polarity", "Subjectivity", "Sentiment", "Top Words"])
+    for i, link in enumerate(links[:5], 1):  # limit to 5 articles for demo
+        print(f"\nFetching article {i}: {link}")
+        row = fetch_and_analyze_article(link, i)
+        writer.writerow(row)
+
+print(f"\n✅ Saved summary of {min(5, len(links))} articles to {SUMMARY_FILE}")
+
+
+import pandas as pd
+
+def search_interface():
+    print("\n=== Article Search Interface ===")
+    df = pd.read_csv(SUMMARY_FILE)
+
+    while True:
+        print("\nOptions:")
+        print("1. Search by keyword in title")
+        print("2. Filter by sentiment (Positive/Negative/Neutral)")
+        print("3. Show top N articles")
+        print("4. Exit")
+
+        choice = input("Enter choice: ").strip()
+
+        if choice == "1":
+            keyword = input("Enter keyword to search in titles: ").strip().lower()
+            results = df[df["Title"].str.lower().str.contains(keyword, na=False)]
+            print(results[["ID", "Title", "Sentiment"]])
+
+        elif choice == "2":
+            sent = input("Enter sentiment (Positive/Negative/Neutral): ").strip().capitalize()
+            results = df[df["Sentiment"] == sent]
+            print(results[["ID", "Title", "Sentiment"]])
+
+        elif choice == "3":
+            try:
+                n = int(input("How many articles to display? "))
+            except ValueError:
+                n = 5
+            print(df.head(n)[["ID", "Title", "Sentiment"]])
+
+        elif choice == "4":
+            print("Exiting search interface...")
+            break
+
+        else:
+            print("❌ Invalid choice, try again.")
+
+
+# === Run search menu after scraping ===
+search_interface()
